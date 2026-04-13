@@ -1,271 +1,363 @@
 from __future__ import division
 
-import sys
-import os
 import argparse
-import pdb
+import json
+import math
+import os
+import sys
+
 import numpy as np
-import tensorflow as tf
 import skimage
-# import matplotlib.pyplot as plt
 
 from LSTM_model_convlstm_p543 import LSTM_model
-from pydensecrf import densecrf
-
 from util import data_reader
-from util.processing_tools import *
-from util import im_processing, text_processing, eval_tools
+from util import im_processing, text_processing
+from util.assets import ensure_deeplab_init_weights
+from util.metrics import aggregate_binary_metrics, compute_binary_metrics, save_binary_mask, write_metrics_json
+from util.processing_tools import compute_accuracy
+from util.tf_compat import tf
 
 
-def train(max_iter, snapshot, dataset, setname, mu, lr, bs, tfmodel_folder, conv5):
-    iters_per_log = 100
-    data_folder = './' + dataset + '/' + setname + '_batch/'
-    data_prefix = dataset + '_' + setname
-    snapshot_file = os.path.join(tfmodel_folder, dataset + '_iter_%d.tfmodel')
-    if not os.path.isdir(tfmodel_folder):
-        os.makedirs(tfmodel_folder)
+DEFAULT_MU = np.array((104.00698793, 116.66876762, 122.67891434), dtype=np.float32)
+INPUT_H = 320
+INPUT_W = 320
+NUM_STEPS = 20
 
-    cls_loss_avg = 0
-    avg_accuracy_all, avg_accuracy_pos, avg_accuracy_neg = 0, 0, 0
-    decay = 0.99
-    vocab_size = 8803 if dataset == 'referit' else 12112
 
-    model = LSTM_model(mode='train', vocab_size=vocab_size, start_lr=lr, batch_size=bs, conv5=conv5)
+def get_data_paths(dataset, setname):
+    return './%s/%s_batch/' % (dataset, setname), '%s_%s' % (dataset, setname)
 
-    weights = './data/weights/deeplab_resnet_init.ckpt'
-    load_var = {var.op.name: var for var in tf.global_variables()
-                if var.name.startswith('res') or var.name.startswith('bn') or var.name.startswith('conv1')}
 
-    snapshot_loader = tf.train.Saver(load_var)
-    snapshot_saver = tf.train.Saver(max_to_keep = 1000)
+def get_vocab_file(dataset):
+    if dataset == 'referit':
+        return './data/vocabulary_referit.txt'
+    if dataset == 'plantseg':
+        return './data/vocabulary_plantseg.txt'
+    return './data/vocabulary_Gref.txt'
 
-    config = tf.ConfigProto()
-    config.gpu_options.allow_growth = True
-    sess = tf.Session(config=config)
-    sess.run(tf.global_variables_initializer())
-    snapshot_loader.restore(sess, weights)
 
-    im_h, im_w, num_steps = model.H, model.W, model.num_steps
-    text_batch = np.zeros((bs, num_steps), dtype=np.float32)
-    image_batch = np.zeros((bs, im_h, im_w, 3), dtype=np.float32)
-    mask_batch = np.zeros((bs, im_h, im_w, 1), dtype=np.float32)
+def get_vocab_size(dataset):
+    return len(text_processing.load_vocab_dict_from_file(get_vocab_file(dataset)))
 
+
+def get_checkpoint_prefix(tfmodel_folder, dataset, epoch):
+    return os.path.join(tfmodel_folder, '%s_epoch_%03d.tfmodel' % (dataset, epoch))
+
+
+def get_state_path(tfmodel_folder, dataset):
+    return os.path.join(tfmodel_folder, '%s_training_state.json' % dataset)
+
+
+def scalar_value(value):
+    if isinstance(value, np.ndarray):
+        if value.shape == ():
+            return value.item()
+        if value.size == 1:
+            return value.reshape(()).item()
+    return value
+
+
+def load_training_state(tfmodel_folder, dataset):
+    state_path = get_state_path(tfmodel_folder, dataset)
+    if not os.path.exists(state_path):
+        return None
+    with open(state_path, 'r', encoding='utf-8') as handle:
+        return json.load(handle)
+
+
+def save_training_state(tfmodel_folder, dataset, payload):
+    write_metrics_json(get_state_path(tfmodel_folder, dataset), payload)
+
+
+def resolve_checkpoint(tfmodel_folder, dataset, checkpoint_spec):
+    if checkpoint_spec == 'best':
+        state = load_training_state(tfmodel_folder, dataset)
+        if not state or not state.get('best_checkpoint'):
+            raise RuntimeError('No best checkpoint recorded under %s' % tfmodel_folder)
+        return state['best_checkpoint']
+
+    if checkpoint_spec.isdigit():
+        epoch_value = int(checkpoint_spec)
+        candidates = [
+            get_checkpoint_prefix(tfmodel_folder, dataset, epoch_value),
+            os.path.join(tfmodel_folder, '%s_iter_%d.tfmodel' % (dataset, epoch_value)),
+        ]
+        for candidate in candidates:
+            if tf.train.checkpoint_exists(candidate) or os.path.exists(candidate):
+                return candidate
+        raise RuntimeError('Checkpoint %s not found in %s' % (checkpoint_spec, tfmodel_folder))
+
+    if tf.train.checkpoint_exists(checkpoint_spec) or os.path.exists(checkpoint_spec):
+        return checkpoint_spec
+    raise RuntimeError('Checkpoint %s not found.' % checkpoint_spec)
+
+
+def maybe_apply_densecrf(prob_map, proc_im):
+    try:
+        from pydensecrf import densecrf
+    except ImportError as exc:
+        raise RuntimeError('DenseCRF requested but pydensecrf is not installed.') from exc
+
+    unary_fg = -np.log(np.clip(prob_map, 1e-8, 1.0))
+    unary_bg = -np.log(np.clip(1.0 - prob_map, 1e-8, 1.0))
+    unary = np.concatenate(
+        [np.expand_dims(unary_bg, axis=0), np.expand_dims(unary_fg, axis=0)],
+        axis=0,
+    ).reshape((2, -1))
+
+    height, width = prob_map.shape
+    d = densecrf.DenseCRF2D(width, height, 2)
+    d.setUnaryEnergy(unary)
+    d.addPairwiseGaussian(sxy=3, compat=3)
+    d.addPairwiseBilateral(sxy=20, srgb=3, rgbim=proc_im, compat=10)
+    refined = np.argmax(d.inference(5), axis=0).reshape((height, width)).astype(np.uint8)
+    return refined
+
+
+def prepare_train_batch(batch, mu):
+    text = batch['text_batch'].astype(np.int32)
+    im = batch['im_batch'].astype(np.float32)
+    mask = batch['mask_batch'].astype(np.float32)
+
+    im = im[:, :, ::-1]
+    im -= mu
+    return text, im, np.expand_dims(mask, axis=2)
+
+
+def evaluate_checkpoint(weights, dataset, setname, mu, results_dir=None, save_predictions=False, dcrf=False):
+    graph = tf.Graph()
+    with graph.as_default():
+        model = LSTM_model(H=INPUT_H, W=INPUT_W, mode='eval', vocab_size=get_vocab_size(dataset))
+        saver = tf.train.Saver()
+        config = tf.ConfigProto()
+        config.gpu_options.allow_growth = True
+
+        data_folder, data_prefix = get_data_paths(dataset, setname)
+        reader = data_reader.DataReader(data_folder, data_prefix, shuffle=False)
+        metrics_records = []
+
+        with tf.Session(config=config) as sess:
+            sess.run(tf.global_variables_initializer())
+            saver.restore(sess, weights)
+
+            progress_step = max(1, reader.num_batch // 50)
+            for n_iter in range(reader.num_batch):
+                if n_iter % progress_step == 0:
+                    sys.stdout.write('.')
+                    sys.stdout.flush()
+
+                batch = reader.read_batch(is_log=False)
+                text = batch['text_batch'].astype(np.int32)
+                im = batch['im_batch']
+                mask = batch['mask_batch'].astype(np.float32)
+
+                proc_im = skimage.img_as_ubyte(im_processing.resize_and_pad(im, INPUT_H, INPUT_W))
+                proc_im_input = proc_im.astype(np.float32)
+                proc_im_input = proc_im_input[:, :, ::-1]
+                proc_im_input -= mu
+
+                sigm_val = sess.run(
+                    model.sigm,
+                    feed_dict={
+                        model.words: np.expand_dims(text, axis=0),
+                        model.im: np.expand_dims(proc_im_input, axis=0),
+                    },
+                )
+
+                prob_map = np.squeeze(sigm_val)
+                pred_raw = (prob_map >= 0.5).astype(np.uint8)
+                if dcrf:
+                    pred_raw = maybe_apply_densecrf(prob_map, proc_im)
+
+                predicts = im_processing.resize_and_crop(pred_raw, mask.shape[0], mask.shape[1]) >= 0.5
+                metric_record = compute_binary_metrics(predicts, mask > 0)
+                metrics_records.append(metric_record)
+
+                if save_predictions and results_dir:
+                    mask_rel_path = scalar_value(batch.get('mask_path', 'sample_%06d.png' % n_iter))
+                    output_path = os.path.join(results_dir, mask_rel_path)
+                    save_binary_mask(predicts.astype(np.uint8), output_path)
+
+            sys.stdout.write('\n')
+
+    aggregated = aggregate_binary_metrics(metrics_records)
+    aggregated['checkpoint'] = weights
+    aggregated['split'] = setname
+    return aggregated
+
+
+def train(args, mu):
+    if args.download_weights:
+        ensure_deeplab_init_weights(args.weights)
+
+    data_folder, data_prefix = get_data_paths(args.d, args.t)
     reader = data_reader.DataReader(data_folder, data_prefix)
-    for n_iter in range(max_iter):
+    steps_per_epoch = int(math.ceil(float(reader.num_batch) / float(args.bs)))
 
-        for n_batch in range(bs):
-            batch = reader.read_batch(is_log = (n_batch==0 and n_iter%iters_per_log==0))
-            text = batch['text_batch']
-            im = batch['im_batch'].astype(np.float32)
-            mask = np.expand_dims(batch['mask_batch'].astype(np.float32), axis=2)
+    if not os.path.isdir(args.f):
+        os.makedirs(args.f)
 
-            im = im[:,:,::-1]
-            im -= mu
+    graph = tf.Graph()
+    with graph.as_default():
+        model = LSTM_model(
+            mode='train',
+            vocab_size=get_vocab_size(args.d),
+            start_lr=args.lr,
+            batch_size=args.bs,
+            conv5=args.conv5,
+        )
 
-            text_batch[n_batch, ...] = text
-            image_batch[n_batch, ...] = im
-            mask_batch[n_batch, ...] = mask
+        load_var = {
+            var.op.name: var for var in tf.global_variables()
+            if var.name.startswith('res') or var.name.startswith('bn') or var.name.startswith('conv1')
+        }
+        snapshot_loader = tf.train.Saver(load_var)
+        snapshot_saver = tf.train.Saver(max_to_keep=args.epochs + 2)
+        config = tf.ConfigProto()
+        config.gpu_options.allow_growth = True
 
-        _, cls_loss_val, lr_val, scores_val, label_val = sess.run([model.train_step, 
-            model.cls_loss, 
-            model.learning_rate, 
-            model.pred, 
-            model.target], 
-            feed_dict={
-                model.words: text_batch, #np.expand_dims(text, axis=0),
-                model.im: image_batch, #np.expand_dims(im, axis=0),
-                model.target_fine: mask_batch #np.expand_dims(mask, axis=0)
-            })
-        cls_loss_avg = decay*cls_loss_avg + (1-decay)*cls_loss_val
+        with tf.Session(config=config) as sess:
+            sess.run(tf.global_variables_initializer())
+            snapshot_loader.restore(sess, args.weights)
 
-        # Accuracy
-        accuracy_all, accuracy_pos, accuracy_neg = compute_accuracy(scores_val, label_val)
-        avg_accuracy_all = decay*avg_accuracy_all + (1-decay)*accuracy_all
-        avg_accuracy_pos = decay*avg_accuracy_pos + (1-decay)*accuracy_pos
-        avg_accuracy_neg = decay*avg_accuracy_neg + (1-decay)*accuracy_neg
+            cls_loss_avg = 0.0
+            avg_accuracy_all, avg_accuracy_pos, avg_accuracy_neg = 0.0, 0.0, 0.0
+            decay = 0.99
+            history = []
+            best_metric = -1.0
+            best_epoch = None
+            best_checkpoint = None
 
-        if n_iter%iters_per_log==0:
-            print('iter = %d, loss (cur) = %f, loss (avg) = %f, lr = %f' 
-                    % (n_iter, cls_loss_val, cls_loss_avg, lr_val))
-            print('iter = %d, accuracy (cur) = %f (all), %f (pos), %f (neg)'
-                    % (n_iter, accuracy_all, accuracy_pos, accuracy_neg))
-            print('iter = %d, accuracy (avg) = %f (all), %f (pos), %f (neg)'
-                    % (n_iter, avg_accuracy_all, avg_accuracy_pos, avg_accuracy_neg))
+            for epoch in range(1, args.epochs + 1):
+                for step in range(steps_per_epoch):
+                    text_batch = np.zeros((args.bs, model.num_steps), dtype=np.int32)
+                    image_batch = np.zeros((args.bs, model.H, model.W, 3), dtype=np.float32)
+                    mask_batch = np.zeros((args.bs, model.H, model.W, 1), dtype=np.float32)
 
-        # Save snapshot
-        if (n_iter+1) % snapshot == 0 or (n_iter+1) >= max_iter:
-            snapshot_saver.save(sess, snapshot_file % (n_iter+1))
-            print('snapshot saved to ' + snapshot_file % (n_iter+1))
+                    for n_batch in range(args.bs):
+                        batch = reader.read_batch(is_log=(n_batch == 0 and step == 0))
+                        text, image, mask = prepare_train_batch(batch, mu)
+                        text_batch[n_batch, ...] = text
+                        image_batch[n_batch, ...] = image
+                        mask_batch[n_batch, ...] = mask
 
-    print('Optimization done.')
+                    _, cls_loss_val, lr_val, scores_val, label_val = sess.run(
+                        [model.train_step, model.cls_loss, model.learning_rate, model.pred, model.target],
+                        feed_dict={
+                            model.words: text_batch,
+                            model.im: image_batch,
+                            model.target_fine: mask_batch,
+                        },
+                    )
 
+                    cls_loss_avg = decay * cls_loss_avg + (1 - decay) * cls_loss_val
+                    accuracy_all, accuracy_pos, accuracy_neg = compute_accuracy(scores_val, label_val)
+                    avg_accuracy_all = decay * avg_accuracy_all + (1 - decay) * accuracy_all
+                    avg_accuracy_pos = decay * avg_accuracy_pos + (1 - decay) * accuracy_pos
+                    avg_accuracy_neg = decay * avg_accuracy_neg + (1 - decay) * accuracy_neg
 
-def test(iter, dataset, visualize, setname, dcrf, mu, tfmodel_folder):
-    data_folder = './' + dataset + '/' + setname + '_batch/'
-    data_prefix = dataset + '_' + setname
-    if visualize:
-        save_dir = './' + dataset + '/visualization/' + str(iter) + '/'
-        if not os.path.isdir(save_dir):
-            os.makedirs(save_dir)
-    weights = os.path.join(tfmodel_folder, dataset + '_iter_' + str(iter) + '.tfmodel')
-    
-    score_thresh = 1e-9
-    eval_seg_iou_list = [.5, .6, .7, .8, .9]
-    cum_I, cum_U = 0, 0
-    mean_IoU, mean_dcrf_IoU = 0, 0
-    seg_correct = np.zeros(len(eval_seg_iou_list), dtype=np.int32)
-    if dcrf:
-        cum_I_dcrf, cum_U_dcrf = 0, 0
-        seg_correct_dcrf = np.zeros(len(eval_seg_iou_list), dtype=np.int32)
-    seg_total = 0.
-    H, W = 320, 320
-    vocab_size = 8803 if dataset == 'referit' else 12112
-    IU_result = list()
+                checkpoint_prefix = get_checkpoint_prefix(args.f, args.d, epoch)
+                snapshot_saver.save(sess, checkpoint_prefix)
+                print(
+                    'epoch = %d, loss(avg) = %f, lr = %f, acc(avg) = %f/%f/%f'
+                    % (epoch, cls_loss_avg, lr_val, avg_accuracy_all, avg_accuracy_pos, avg_accuracy_neg)
+                )
 
-    model = LSTM_model(H=H, W=W, mode='eval', vocab_size=vocab_size)
+                val_metrics = evaluate_checkpoint(
+                    weights=checkpoint_prefix,
+                    dataset=args.d,
+                    setname=args.val_split,
+                    mu=mu,
+                    results_dir=None,
+                    save_predictions=False,
+                    dcrf=False,
+                )
+                val_metrics['epoch'] = epoch
+                history.append(val_metrics)
+                write_metrics_json(
+                    os.path.join(args.f, '%s_val_epoch_%03d.json' % (args.d, epoch)),
+                    val_metrics,
+                )
 
-    # Load pretrained model
-    snapshot_restorer = tf.train.Saver()
-    config = tf.ConfigProto()
-    config.gpu_options.allow_growth = True
-    sess = tf.Session(config=config)
-    sess.run(tf.global_variables_initializer())
-    snapshot_restorer.restore(sess, weights)
-    reader = data_reader.DataReader(data_folder, data_prefix, shuffle=False)
+                if val_metrics['IoU'] > best_metric:
+                    best_metric = val_metrics['IoU']
+                    best_epoch = epoch
+                    best_checkpoint = checkpoint_prefix
 
-    NN = reader.num_batch
-    for n_iter in range(reader.num_batch):
+                save_training_state(
+                    args.f,
+                    args.d,
+                    {
+                        'dataset': args.d,
+                        'epochs': args.epochs,
+                        'best_epoch': best_epoch,
+                        'best_checkpoint': best_checkpoint,
+                        'selection_metric': 'IoU',
+                        'history': history,
+                    },
+                )
 
-        if n_iter % (NN//50) == 0:
-            if n_iter/(NN//50)%5 == 0:
-                sys.stdout.write(str(n_iter/(NN//50)//5))
-            else:
-                sys.stdout.write('.')
-            sys.stdout.flush()
-
-        batch = reader.read_batch(is_log = False)
-        text = batch['text_batch']
-        im = batch['im_batch']
-        mask = batch['mask_batch'].astype(np.float32)
-
-        proc_im = skimage.img_as_ubyte(im_processing.resize_and_pad(im, H, W))
-        proc_im_ = proc_im.astype(np.float32)
-        proc_im_ = proc_im_[:,:,::-1]
-        proc_im_ -= mu
-
-        scores_val, up_val, sigm_val = sess.run([model.pred, model.up, model.sigm],
-            feed_dict={
-                model.words: np.expand_dims(text, axis=0),
-                model.im: np.expand_dims(proc_im_, axis=0)
-            })
-
-        # scores_val = np.squeeze(scores_val)
-        # pred_raw = (scores_val >= score_thresh).astype(np.float32)
-        up_val = np.squeeze(up_val)
-        pred_raw = (up_val >= score_thresh).astype(np.float32)
-        predicts = im_processing.resize_and_crop(pred_raw, mask.shape[0], mask.shape[1])
-        if dcrf:
-            # Dense CRF post-processing
-            sigm_val = np.squeeze(sigm_val)
-            d = densecrf.DenseCRF2D(W, H, 2)
-            U = np.expand_dims(-np.log(sigm_val), axis=0)
-            U_ = np.expand_dims(-np.log(1 - sigm_val), axis=0)
-            unary = np.concatenate((U_, U), axis=0)
-            unary = unary.reshape((2, -1))
-            d.setUnaryEnergy(unary)
-            d.addPairwiseGaussian(sxy=3, compat=3)
-            d.addPairwiseBilateral(sxy=20, srgb=3, rgbim=proc_im, compat=10)
-            Q = d.inference(5)
-            pred_raw_dcrf = np.argmax(Q, axis=0).reshape((H, W)).astype(np.float32)
-            predicts_dcrf = im_processing.resize_and_crop(pred_raw_dcrf, mask.shape[0], mask.shape[1])
-
-        if visualize:
-            sent = batch['sent_batch'][0]
-            visualize_seg(im, predicts, sent)
-            if dcrf:
-                visualize_seg(im, predicts_dcrf, sent)
-
-        I, U = eval_tools.compute_mask_IU(predicts, mask)
-        IU_result.append({'batch_no': n_iter, 'I': I, 'U': U})
-        mean_IoU += float(I) / U
-        cum_I += I
-        cum_U += U
-        msg = 'cumulative IoU = %f' % (cum_I/cum_U)
-        for n_eval_iou in range(len(eval_seg_iou_list)):
-            eval_seg_iou = eval_seg_iou_list[n_eval_iou]
-            seg_correct[n_eval_iou] += (I/U >= eval_seg_iou)
-        if dcrf:
-            I_dcrf, U_dcrf = eval_tools.compute_mask_IU(predicts_dcrf, mask)
-            mean_dcrf_IoU += float(I_dcrf) / U_dcrf
-            cum_I_dcrf += I_dcrf
-            cum_U_dcrf += U_dcrf
-            msg += '\tcumulative IoU (dcrf) = %f' % (cum_I_dcrf/cum_U_dcrf)
-            for n_eval_iou in range(len(eval_seg_iou_list)):
-                eval_seg_iou = eval_seg_iou_list[n_eval_iou]
-                seg_correct_dcrf[n_eval_iou] += (I_dcrf/U_dcrf >= eval_seg_iou)
-        # print(msg)
-        seg_total += 1
-
-    # Print results
-    print('Segmentation evaluation (without DenseCRF):')
-    result_str = ''
-    for n_eval_iou in range(len(eval_seg_iou_list)):
-        result_str += 'precision@%s = %f\n' % \
-            (str(eval_seg_iou_list[n_eval_iou]), seg_correct[n_eval_iou]/seg_total)
-    result_str += 'overall IoU = %f; mean IoU = %f\n' % (cum_I/cum_U, mean_IoU/seg_total)
-    print(result_str)
-    if dcrf:
-        print('Segmentation evaluation (with DenseCRF):')
-        result_str = ''
-        for n_eval_iou in range(len(eval_seg_iou_list)):
-            result_str += 'precision@%s = %f\n' % \
-                (str(eval_seg_iou_list[n_eval_iou]), seg_correct_dcrf[n_eval_iou]/seg_total)
-        result_str += 'overall IoU = %f; mean IoU = %f\n' % (cum_I_dcrf/cum_U_dcrf, mean_dcrf_IoU/seg_total)
-        print(result_str)
+    print('Training finished. Best epoch: %s' % best_epoch)
 
 
-def visualize_seg(im, predicts, sent):
-    im_seg = im / 2
-    im_seg[:, :, 0] += predicts.astype('uint8') * 100
-    plt.imshow(im_seg.astype('uint8'))
-    plt.title(sent)
-    plt.show()
+def test(args, mu):
+    checkpoint = resolve_checkpoint(args.f, args.d, args.checkpoint)
+    metrics = evaluate_checkpoint(
+        weights=checkpoint,
+        dataset=args.d,
+        setname=args.t,
+        mu=mu,
+        results_dir=args.results_dir,
+        save_predictions=args.save_predictions,
+        dcrf=args.c,
+    )
+    write_metrics_json(os.path.join(args.results_dir, '%s_%s_metrics.json' % (args.d, args.t)), metrics)
+    print(json.dumps(metrics, indent=2, sort_keys=True))
+
+
+def build_arg_parser():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('-g', type=str, default='0')
+    parser.add_argument('-i', type=int, default=0)
+    parser.add_argument('-s', type=int, default=0)
+    parser.add_argument('-m', type=str, required=True)
+    parser.add_argument('-d', type=str, default='plantseg')
+    parser.add_argument('-t', type=str, default='train')
+    parser.add_argument('-f', type=str, required=True)
+    parser.add_argument('-lr', type=float, default=0.00025)
+    parser.add_argument('-bs', type=int, default=1)
+    parser.add_argument('-v', default=False, action='store_true')
+    parser.add_argument('-c', default=False, action='store_true')
+    parser.add_argument('-conv5', default=False, action='store_true')
+    parser.add_argument('--epochs', type=int, default=50)
+    parser.add_argument('--checkpoint', type=str, default='best')
+    parser.add_argument('--weights', type=str, default='./data/weights/deeplab_resnet_init.ckpt')
+    parser.add_argument('--download-weights', dest='download_weights', action='store_true')
+    parser.add_argument('--no-download-weights', dest='download_weights', action='store_false')
+    parser.set_defaults(download_weights=True)
+    parser.add_argument('--val-split', type=str, default='val')
+    parser.add_argument('--results-dir', type=str, default='./results')
+    parser.add_argument('--save-predictions', dest='save_predictions', action='store_true')
+    parser.add_argument('--no-save-predictions', dest='save_predictions', action='store_false')
+    parser.set_defaults(save_predictions=True)
+    return parser
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument('-g', type = str, default = '0')
-    parser.add_argument('-i', type = int, default = 800000)
-    parser.add_argument('-s', type = int, default = 100000)
-    parser.add_argument('-m', type = str) # 'train' 'test'
-    parser.add_argument('-d', type = str, default = 'referit') # 'Gref' 'unc' 'unc+' 'referit'
-    parser.add_argument('-t', type = str) # 'train' 'trainval' 'val' 'test' 'testA' 'testB'
-    parser.add_argument('-f', type = str) # directory to save models
-    parser.add_argument('-lr', type = float, default = 0.00025) # start learning rate
-    parser.add_argument('-bs', type = int, default = 1) # batch size
-    parser.add_argument('-v', default = False, action = 'store_true') # visualization
-    parser.add_argument('-c', default = False, action = 'store_true') # whether or not apply DenseCRF
-    parser.add_argument('-conv5', default = False, action = 'store_true') # finetune conv layers
-
-    args = parser.parse_args()
+    args = build_arg_parser().parse_args()
     os.environ['CUDA_VISIBLE_DEVICES'] = args.g
-    mu = np.array((104.00698793, 116.66876762, 122.67891434))
+
+    if args.m == 'train' and args.i > 0:
+        args.epochs = args.i
+    elif args.m == 'test' and args.i > 0 and args.checkpoint == 'best':
+        args.checkpoint = str(args.i)
+
+    if args.v:
+        import matplotlib.pyplot as plt  # noqa: F401
 
     if args.m == 'train':
-        train(max_iter = args.i, 
-              snapshot = args.s, 
-              dataset = args.d, 
-              setname = args.t,
-              mu = mu,
-              lr = args.lr,
-              bs = args.bs,
-              tfmodel_folder = args.f,
-              conv5 = args.conv5)
+        train(args, DEFAULT_MU)
     elif args.m == 'test':
-        test(iter = args.i, 
-             dataset = args.d, 
-             visualize = args.v,
-             setname = args.t,
-             dcrf = args.c,
-             mu = mu,
-             tfmodel_folder = args.f)
+        test(args, DEFAULT_MU)
+    else:
+        raise ValueError('Unknown mode %s' % args.m)

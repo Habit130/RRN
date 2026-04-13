@@ -1,0 +1,13 @@
+name: rrn-plantseg-cu118
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pip
+  - numpy<2
+  - scipy
+  - scikit-image
+  - pillow
+  - cython
+  - pip:
+      - -r requirements.linux-4090.txt

@@ -1,7 +1,7 @@
 from __future__ import absolute_import, division, print_function
 
-import tensorflow as tf
 import numpy as np
+from util.tf_compat import tf
 
 def weighed_logistic_loss(scores, labels, pos_loss_mult=1.0, neg_loss_mult=1.0):
     # Apply different weights to loss of positive samples and negative samples
@@ -17,7 +17,7 @@ def weighed_logistic_loss(scores, labels, pos_loss_mult=1.0, neg_loss_mult=1.0):
 
 def logistic_loss_cond(scores, labels):
     # Classification loss as the average of weighed per-score loss
-    cond = tf.select(tf.equal(labels, tf.zeros(tf.shape(labels))), 
+    cond = tf.where(tf.equal(labels, tf.zeros(tf.shape(labels))),
         tf.zeros(tf.shape(labels)),
         tf.nn.sigmoid_cross_entropy_with_logits(logits = scores, labels = labels)
         )
@@ -35,7 +35,7 @@ def dsc_loss(scores, labels):
     scores = tf.sigmoid(scores)
     inter = tf.scalar_mul(2., tf.reduce_sum(tf.multiply(scores, labels), [1, 2, 3]))
     union = tf.add(tf.reduce_sum(scores, [1, 2, 3]), tf.reduce_sum(labels, [1, 2, 3]))
-    dsc_loss = tf.reduce_mean(tf.sub(1., tf.div(inter, union)))
+    dsc_loss = tf.reduce_mean(tf.subtract(1., tf.divide(inter, union)))
 
     return dsc_loss
 
@@ -43,15 +43,15 @@ def iou_loss(scores, labels):
     scores = tf.sigmoid(scores)
     inter = tf.reduce_sum(tf.multiply(scores, labels), [1, 2, 3])
     union = tf.add(tf.reduce_sum(scores, [1, 2, 3]), tf.reduce_sum(labels, [1, 2, 3]))
-    union = tf.sub(union, inter)
-    iou_loss = tf.reduce_mean(tf.sub(1., tf.div(inter, union)))
+    union = tf.subtract(union, inter)
+    iou_loss = tf.reduce_mean(tf.subtract(1., tf.divide(inter, union)))
 
     return iou_loss
 
 def smooth_l1_loss(scores, labels, ld=1.0):
     box_diff = scores - labels
     abs_box_diff = tf.abs(box_diff)
-    smooth_l1_sign = tf.stop_gradient(tf.to_float(tf.less(abs_box_diff, 1.)))
+    smooth_l1_sign = tf.stop_gradient(tf.cast(tf.less(abs_box_diff, 1.), tf.float32))
     loss_box_raw = tf.pow(box_diff, 2) * 0.5 * smooth_l1_sign \
                    + (abs_box_diff - 0.5) * (1.0 - smooth_l1_sign)
     loss_box = ld * tf.reduce_mean(tf.reduce_sum(loss_box_raw, [1]))

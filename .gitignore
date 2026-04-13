@@ -1,6 +1,7 @@
 data/coco
 data/referit
 data/weights
+data/vocabulary_plantseg.txt
 
 external/cocoapi
 external/refer
@@ -9,6 +10,11 @@ Gref/*
 unc/*
 unc+/*
 referit/*
+plantseg/*
 ckpts/*
+results/*
 
 *.pyc
+__pycache__/
+util/__pycache__/
+tools/__pycache__/

@@ -1,6 +1,12 @@
 import numpy as np
-import tensorflow as tf
 import sys
+import os
+from util.tf_compat import tf, xavier_initializer_conv2d
+
+DEEPLAB_ROOT = os.path.join(os.path.dirname(__file__), 'external', 'tensorflow-deeplab-resnet')
+if DEEPLAB_ROOT not in sys.path:
+    sys.path.insert(0, DEEPLAB_ROOT)
+
 from deeplab_resnet import model as deeplab101
 from util.cell import ConvLSTMCell
 
@@ -146,7 +152,7 @@ class LSTM_model(object):
     def _conv(self, name, x, filter_size, in_filters, out_filters, strides):
         with tf.variable_scope(name):
             w = tf.get_variable('DW', [filter_size, filter_size, in_filters, out_filters], 
-                initializer=tf.contrib.layers.xavier_initializer_conv2d())
+                initializer=xavier_initializer_conv2d())
             b = tf.get_variable('biases', out_filters, initializer=tf.constant_initializer(0.))
             return tf.nn.conv2d(x, w, strides, padding='SAME') + b
 

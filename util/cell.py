@@ -1,4 +1,4 @@
-import tensorflow as tf
+from util.tf_compat import layer_norm, tf
 
 class ConvLSTMCell(tf.nn.rnn_cell.RNNCell):
   """A LSTM cell with convolutions instead of multiplications.
@@ -37,7 +37,7 @@ class ConvLSTMCell(tf.nn.rnn_cell.RNNCell):
     c, h = state
 
     x = tf.concat([x, h], axis=self._feature_axis)
-    n = x.shape[-1].value
+    n = int(x.shape[-1])
     m = 4 * self._filters if self._filters > 1 else 4
     W = tf.get_variable('kernel', self._kernel + [n, m])
     y = tf.nn.convolution(x, W, 'SAME', data_format=self._data_format)
@@ -50,9 +50,9 @@ class ConvLSTMCell(tf.nn.rnn_cell.RNNCell):
       f += tf.get_variable('W_cf', c.shape[1:]) * c
 
     if self._normalize:
-      j = tf.contrib.layers.layer_norm(j)
-      i = tf.contrib.layers.layer_norm(i)
-      f = tf.contrib.layers.layer_norm(f)
+      j = layer_norm(j, scope='ln_j')
+      i = layer_norm(i, scope='ln_i')
+      f = layer_norm(f, scope='ln_f')
 
     f = tf.sigmoid(f + self._forget_bias)
     i = tf.sigmoid(i)
@@ -62,8 +62,8 @@ class ConvLSTMCell(tf.nn.rnn_cell.RNNCell):
       o += tf.get_variable('W_co', c.shape[1:]) * c
 
     if self._normalize:
-      o = tf.contrib.layers.layer_norm(o)
-      c = tf.contrib.layers.layer_norm(c)
+      o = layer_norm(o, scope='ln_o')
+      c = layer_norm(c, scope='ln_c')
 
     o = tf.sigmoid(o)
     h = o * self._activation(c)
@@ -108,7 +108,7 @@ class ConvGRUCell(tf.nn.rnn_cell.RNNCell):
     return self._size
 
   def call(self, x, h):
-    channels = x.shape[self._feature_axis].value
+    channels = int(x.shape[self._feature_axis])
 
     with tf.variable_scope('gates'):
       inputs = tf.concat([x, h], axis=self._feature_axis)
@@ -118,8 +118,8 @@ class ConvGRUCell(tf.nn.rnn_cell.RNNCell):
       y = tf.nn.convolution(inputs, W, 'SAME', data_format=self._data_format)
       if self._normalize:
         r, u = tf.split(y, 2, axis=self._feature_axis)
-        r = tf.contrib.layers.layer_norm(r)
-        u = tf.contrib.layers.layer_norm(u)
+        r = layer_norm(r, scope='ln_r')
+        u = layer_norm(u, scope='ln_u')
       else:
         y += tf.get_variable('bias', [m], initializer=tf.ones_initializer())
         r, u = tf.split(y, 2, axis=self._feature_axis)
@@ -136,7 +136,7 @@ class ConvGRUCell(tf.nn.rnn_cell.RNNCell):
       W = tf.get_variable('kernel', self._kernel + [n, m])
       y = tf.nn.convolution(inputs, W, 'SAME', data_format=self._data_format)
       if self._normalize:
-        y = tf.contrib.layers.layer_norm(y)
+        y = layer_norm(y, scope='ln_candidate')
       else:
         y += tf.get_variable('bias', [m], initializer=tf.zeros_initializer())
       h = u * h + (1 - u) * self._activation(y)
